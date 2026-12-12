@@ -1,0 +1,1 @@
+{"name": "dense", "model": "dense", "tokenizer": "tokenizer.json", "template": "plain", "stop_ids": [7], "context": 64}

@@ -1,0 +1,16 @@
+{
+  "model": "../tests/fixtures/qwen35.json",
+  "dataset": "examples.jsonl",
+  "output": "../runs/qwen35-sft",
+  "objective": "sft",
+  "mode": "qlora",
+  "rank": 2,
+  "accumulation": 2,
+  "workers": [{}],
+  "device": "cpu",
+  "steps": 4,
+  "eval_every": 2,
+  "lr": 0.003,
+  "max_tokens": 4,
+  "target_domain": "instruction"
+}

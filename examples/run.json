@@ -1,0 +1,16 @@
+{
+  "model": "../tests/fixtures/dense.json",
+  "dataset": "examples.jsonl",
+  "output": "../runs/first-sft",
+  "objective": "sft",
+  "mode": "lora",
+  "rank": 2,
+  "steps": 4,
+  "accumulation": 2,
+  "eval_every": 2,
+  "lr": 0.009,
+  "device": "cpu",
+  "max_tokens": 4,
+  "target_domain": "instruction",
+  "protected_margin": 0.02
+}

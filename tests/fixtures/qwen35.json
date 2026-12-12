@@ -1,0 +1,10 @@
+{
+  "name": "tiny-qwen35",
+  "model": "qwen35",
+  "tokenizer": "tokenizer.json",
+  "template": "plain",
+  "stop_ids": [
+    3
+  ],
+  "context": 64
+}

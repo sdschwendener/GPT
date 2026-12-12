@@ -1,0 +1,6 @@
+{"id":"a","source":"instruction-1","domain":"instruction","split":"train","messages":[{"role":"user","content":"Reply ok."}],"answer":"ok"}
+{"id":"b","source":"writing-1","domain":"writing","split":"train","reference":true,"messages":[{"role":"user","content":"Ask for one more day politely."}],"answer":"Could I have one more day?"}
+{"id":"c","source":"instruction-2","domain":"instruction","split":"validation","messages":[{"role":"user","content":"Write just ok."}],"answer":"ok"}
+{"id":"d","source":"writing-2","domain":"writing","split":"validation","reference":true,"messages":[{"role":"user","content":"Thank a friend for the gift."}],"answer":"Thank you for the thoughtful gift."}
+{"id":"e","source":"instruction-3","domain":"instruction","split":"test","messages":[{"role":"user","content":"Acknowledge with ok."}],"answer":"ok"}
+{"id":"f","source":"writing-3","domain":"writing","split":"test","reference":true,"messages":[{"role":"user","content":"Welcome a colleague to the team."}],"answer":"Welcome to the team. We're glad you're here."}

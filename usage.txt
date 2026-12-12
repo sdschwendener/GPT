@@ -1,0 +1,14 @@
+Hearth local model runtime
+  hearth [serve] MODEL.json
+  hearth inspect MODEL.json
+  hearth data validate DATA.jsonl
+  hearth data split INPUT.jsonl NEW.jsonl
+  hearth train RUN.json
+  hearth resume RUN.json
+  hearth export RUN.json STEP NEW_DIRECTORY
+  hearth merge-adapter BASE.json ADAPTER_DIRECTORY NEW_DIRECTORY
+  hearth distill-data TEACHER.json INPUT.jsonl NEW.jsonl
+  hearth eval BASE.json CANDIDATE.json DATA.jsonl TARGET_DOMAIN MARGIN
+  hearth blind BASE.json CANDIDATE.json DATA.jsonl NEW_DIRECTORY validation|test
+  hearth grade KEY.json RATINGS.json
+See TRAINING.md for run fields and review instructions.

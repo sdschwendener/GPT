@@ -1,0 +1,8 @@
+{
+  "name": "Llama 3 Instruct",
+  "model": "models/llama3.gguf",
+  "tokenizer": "models/tokenizer.json",
+  "template": "llama3",
+  "stop_ids": [128009, 128001],
+  "context": 2048
+}
