@@ -80,6 +80,7 @@ impl Replica<'_> {
                             self.a,
                             self.c,
                             row,
+                            (p, t),
                         )? / self.c.accumulation as f64)?;
                         self.net.accumulate(&loss, &mut result.gradients, None)?;
                         f64::from(loss.to_scalar::<f32>()?)

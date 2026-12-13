@@ -7,6 +7,38 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::Path,
 };
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Verifier {
+    #[default]
+    Exact,
+    Integer,
+    FinalLine,
+}
+impl Verifier {
+    fn key(self, text: &str) -> Option<String> {
+        let text = text.trim();
+        match self {
+            Self::Exact => (!text.is_empty()).then(|| text.to_owned()),
+            Self::Integer => text.parse::<i128>().ok().map(|n| n.to_string()),
+            Self::FinalLine => {
+                let mut lines = text.lines().rev();
+                let value = lines.next()?.trim_start().strip_prefix("Final:")?.trim();
+                if value.is_empty() || lines.any(|s| s.trim_start().starts_with("Final:")) {
+                    return None;
+                }
+                Some(value.to_owned())
+            }
+        }
+    }
+}
+#[test]
+fn verifier_boundaries() {
+    assert_eq!(Verifier::Integer.key(" +004 "), Verifier::Integer.key("4"));
+    assert!(Verifier::Integer.key("4.5").is_none());
+    assert!(Verifier::FinalLine.key("Final: 3\nFinal: 4").is_none());
+    assert!(Verifier::FinalLine.key("Final: 4\nextra").is_none());
+}
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Row {
     pub id: String,
@@ -21,11 +53,25 @@ pub struct Row {
     #[serde(default)]
     pub answer: String,
     #[serde(default)]
+    pub verifier: Verifier,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternate_answers: Vec<String>,
+    #[serde(default)]
     pub rejected: String,
     #[serde(default)]
     pub document: String,
     #[serde(flatten)]
     pub metadata: BTreeMap<String, serde_json::Value>,
+}
+impl Row {
+    pub fn accepts(&self, text: &str) -> bool {
+        let Some(key) = self.verifier.key(text) else {
+            return false;
+        };
+        std::iter::once(&self.answer)
+            .chain(&self.alternate_answers)
+            .any(|a| self.verifier.key(a).as_ref() == Some(&key))
+    }
 }
 pub fn read(path: &Path, assign: bool) -> Result<Vec<Row>> {
     read_sources(&[(path, false)], assign)
@@ -105,7 +151,10 @@ fn read_sources(inputs: &[(&Path, bool)], assign: bool) -> Result<Vec<Row>> {
                             m.role.as_str(),
                             "user" | "system" | "assistant"
                         ) && !m.content.trim().is_empty())
-                        && !row.answer.trim().is_empty(),
+                        && (!row.reference || row.verifier == Verifier::Exact)
+                        && std::iter::once(&row.answer)
+                            .chain(&row.alternate_answers)
+                            .all(|a| row.verifier.key(a).is_some()),
                     "invalid conversation: {}",
                     row.id
                 );

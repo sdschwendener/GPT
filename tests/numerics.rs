@@ -86,10 +86,20 @@ fn qwen_hybrid_reference_gradients_and_cache() -> Result<()> {
     );
     let quant = Artifact::open(&root.join("qwen35-q4.json"))?;
     assert!(quant.storage_types.contains("Q4_0"));
+    let packed = Network::load(&quant, &Device::Cpu, "packed", 0, 0)?;
     let quant = Network::load(&quant, &Device::Cpu, "frozen", 0, 0)?;
+    let bytes = |n: &Network| n.base.values().map(|t| t.bytes()).sum::<usize>();
+    assert!(bytes(&packed) < bytes(&quant));
     let expected =
         candle_core::safetensors::load(root.join("qwen35-q4-reference.safetensors"), &Device::Cpu)?;
     let quant_err = maxerr(&quant.logits(&input, 0)?, &expected["logits"])?;
+    let packed_err = maxerr(&packed.logits(&input, 0)?, &expected["logits"])?;
+    println!(
+        "Packed CPU Q4_0 max error {packed_err:e}, bytes {} vs {}",
+        bytes(&packed),
+        bytes(&quant)
+    );
+    assert!(packed_err < 0.01);
     assert!(quant_err < 4e-5, "Q4_0 GGUF logit error {quant_err}");
     println!("Qwen GGUF reference errors: F32 {gg_diff:e}, mixed Q4_0 {quant_err:e}");
     let err = maxerr(&logits, &reference["logits"])?;

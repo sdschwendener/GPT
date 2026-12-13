@@ -10,7 +10,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 
 use crate::qwen35::Hybrid;
-use candle_core::quantized::{GgmlDType, QTensor};
+use candle_core::quantized::{GgmlDType, QMatMul, QTensor};
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -57,6 +57,7 @@ pub struct Network {
     pub full: bool,
     pub scale: f64,
     pub compute: DType,
+    packed_inference: bool,
     cos: Tensor,
     sin: Tensor,
     pub device: Device,
@@ -180,8 +181,15 @@ impl Network {
             );
             Ok(())
         };
+        let packed_inference = mode == "packed";
+        ensure!(
+            !packed_inference || (qwen && gguf.is_some() && devices.iter().all(Device::is_cpu)),
+            "packed inference requires Qwen3.5 GGUF on CPU"
+        );
         if let Some(reader) = &mut gguf {
-            reader.tensors(devices, &mut insert)?;
+            for (name, tensor) in reader.tensors(devices, packed_inference, &mut insert)? {
+                base.insert(name, BaseWeight::Q4(Arc::new(tensor)));
+            }
         } else {
             for p in &a.files {
                 // The input checkpoint is immutable for the duration of the run.
@@ -262,7 +270,7 @@ impl Network {
             anyhow::bail!("unrecognized text-model weight {extra}");
         }
         ensure!(
-            matches!(mode, "frozen" | "lora" | "qlora" | "full"),
+            packed_inference || matches!(mode, "frozen" | "lora" | "qlora" | "full"),
             "unknown update mode"
         );
         ensure!(
@@ -297,7 +305,7 @@ impl Network {
             }
         }
         ensure!(
-            mode == "frozen" || !vars.is_empty(),
+            packed_inference || mode == "frozen" || !vars.is_empty(),
             "no trainable parameters"
         );
         let frequencies = (0..h / 2)
@@ -328,6 +336,7 @@ impl Network {
             base,
             vars,
             full: mode == "full",
+            packed_inference,
             scale: 1.,
             compute,
             cos: theta.cos()?,
@@ -348,6 +357,7 @@ impl Network {
             base: self.base.clone(),
             vars,
             full: self.full,
+            packed_inference: self.packed_inference,
             scale: self.scale,
             compute: self.compute,
             cos: self.cos.clone(),
@@ -364,6 +374,7 @@ impl Network {
             base: self.base.clone(),
             vars: BTreeMap::new(),
             full: false,
+            packed_inference: self.packed_inference,
             scale: 1.,
             compute: self.compute,
             cos: self.cos.clone(),
@@ -387,6 +398,11 @@ impl Network {
         }
     }
     pub(crate) fn linear(&self, x: &Tensor, name: &str) -> Result<Tensor> {
+        if self.packed_inference {
+            if let Some(BaseWeight::Q4(q)) = self.base.get(name) {
+                return Ok(x.apply(&QMatMul::QTensor(q.clone()))?);
+            }
+        }
         let input = x.to_dtype(self.compute)?;
         let w = self.weight(name)?.to_dtype(self.compute)?;
         let y = if self.compute == DType::BF16 && x.device().is_cpu() {
@@ -701,19 +717,18 @@ impl Network {
             .squeeze(1)?;
         Ok((logits, scores))
     }
-    pub fn merged(&self) -> Result<HashMap<String, Tensor>> {
-        let mut result = HashMap::new();
-        for name in self.base.keys() {
-            let mut t = self.weight(name)?.detach();
-            if let Some(a) = self.vars.get(&format!("{name}.A")) {
-                t = (t
-                    + (self.vars[&format!("{name}.B")]
-                        .detach()
-                        .matmul(&a.detach())?
-                        * self.scale)?)?;
-            }
-            result.insert(name.clone(), t);
+    pub(crate) fn merged_weight(&self, name: &str) -> Result<Tensor> {
+        let base = self.weight(name)?.detach();
+        if let Some(a) = self.vars.get(&format!("{name}.A")) {
+            let b = self.vars[&format!("{name}.B")].detach();
+            return Ok((base + (b.matmul(&a.detach())? * self.scale)?)?);
         }
-        Ok(result)
+        Ok(base)
+    }
+    pub fn merged(&self) -> Result<HashMap<String, Tensor>> {
+        self.base
+            .keys()
+            .map(|name| Ok((name.clone(), self.merged_weight(name)?)))
+            .collect()
     }
 }

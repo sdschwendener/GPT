@@ -122,13 +122,28 @@ def multibyte_stream(root):
     examples = [dict(id=k,source=k,domain="encoding",split=k,messages=[dict(role="user",content=k)],answer="€")
                 for k in ("train","validation","test")]
     raw=folder/"verified.jsonl"
+    examples[0].update(answer="euro", alternate_answers=["€"])
     raw.write_text("\n".join(map(json.dumps,examples)))
     distilled=folder/"teacher-output.jsonl"
     cli("distill-data",folder/"manifest.json",raw,distilled)
     cli("data","validate",distilled)
     output=[json.loads(line) for line in distilled.read_text().splitlines()]
     assert output[0]["answer"]=="€" and len(output[0]["teacher"]["revision"])==64
+    assert output[0]["alternate_answers"] == ["euro"]
     assert all("teacher" not in r for r in output[1:])
+
+    # A verified final answer may have an original explanation.
+    solution = "Two pairs make four.\nFinal: 4"
+    replace = dict(type="Replace", pattern={"String": "€"}, content=solution)
+    tokenizer["decoder"] = dict(type="Sequence", decoders=[tokenizer["decoder"], replace])
+    put(folder/"tokenizer.json", tokenizer)
+    examples[0].update(answer="Final: 4", verifier="final_line", alternate_answers=[])
+    raw.write_text("\n".join(map(json.dumps, examples)))
+    cli("distill-data", folder/"manifest.json", raw, folder/"solutions.jsonl")
+    assert json.loads((folder/"solutions.jsonl").read_text().splitlines()[0])["answer"] == solution
+    examples[0]["answer"] = "Final: 5"
+    raw.write_text("\n".join(map(json.dumps, examples)))
+    cli("distill-data", folder/"manifest.json", raw, folder/"wrong.jsonl", ok=False)
 
 def train(root):
     rows=[dict(id=s,domain="target",source=s,split=s,messages=[dict(role="user",content=s+" one")],
@@ -143,6 +158,8 @@ def train(root):
         cfg=dict(model=str(base),dataset=str(data),output=str(out),steps=3,eval_every=2,max_tokens=1,
                  group=16,rank=2,lr=.009,objective="sft" if method=="full" else method,
                  mode="full" if method=="full" else "lora",asynchronous=method=="grpo")
+        if method == "sft":
+            cfg["warmup_steps"] = 2
         if method=="distill":cfg["teacher"]=str(root/"sft-candidate/model.json")
         if method=="dapt":
             raw=root/"documents.jsonl"
@@ -153,9 +170,27 @@ def train(root):
         assert get(out/"status.json")["state"]=="completed"
         assert get(out/"selected.json")["step"]==0  # one held-out source cannot establish a gain
         assert any(m["grad_norm"]>0 for m in metrics),method
+        assert metrics[-1]["updates"] == get(out/"step-3/meta.json")["updates"]
         if method!="grpo":assert metrics[-1]["loss"]<metrics[0]["loss"],(method,metrics)
-        else:assert metrics[1]["rollout"]["behavior"]==0
+        else:
+            assert metrics[1]["rollout"]["behavior"] == 0
+            sparse = root/"sparse"
+            spec = root/"sparse.json"
+            put(spec, dict(cfg, output=str(sparse), checkpoint_every=3))
+            cli("train", spec)
+            assert not (sparse/"step-1").exists()
+            expected = get(out/"step-3/meta.json")["files"]
+            assert get(sparse/"step-3/meta.json")["files"] == expected
+            shutil.rmtree(sparse/"step-3")
+            pending = sparse/"step-2/next.json"
+            valid = pending.read_bytes()
+            pending.write_bytes(valid + b" ")
+            cli("resume", spec, ok=False)
+            pending.write_bytes(valid)
+            cli("resume", spec)
+            assert get(sparse/"step-3/meta.json")["files"] == expected
         if method=="sft":
+            assert [m["lr"] for m in metrics] == [.0045, .009, .009]
             dest=root/"sft-candidate";cli("export",runfile,3,dest)
             remerged=root/"remerged";cli("merge-adapter",base,dest/"adapter",remerged)
             def tensors(folder):
@@ -177,10 +212,22 @@ def train(root):
             with path.open("ab") as f:f.write(b"x")
             cli("resume",runfile,ok=False)
 
+    rows[0]["answer"] = "impossible in one token"
+    bad.write_text("\n".join(map(json.dumps, rows)))
+    idle = root/"uniform"
+    spec = root/"uniform.json"
+    put(spec, dict(model=str(base), dataset=str(bad), output=str(idle),
+                   objective="grpo", steps=1, max_tokens=1))
+    cli("train", spec, ok=False)
+    assert "no optimizer updates" in get(idle/"status.json")["error"]
+    assert not (idle/"selected.json").exists()
+
 def manifest_and_data_checks(root):
     cfg = get(fixtures/"dense.json")
     cfg.update(model=str(fixtures/"dense"), tokenizer=str(root/"tokenizer.json"), template="auto")
-    shutil.copy(fixtures/"tokenizer.json",root/"tokenizer.json")
+    tokenizer = get(fixtures/"tokenizer.json")
+    tokenizer["truncation"] = dict(direction="Right", max_length=2, strategy="LongestFirst", stride=0)
+    put(root/"tokenizer.json", tokenizer)
     put(root/"tokenizer_config.json",dict(chat_template="{% for m in messages %}{{m.role}}: {{m.content}} {% endfor %}{% if add_generation_prompt %}assistant:{% endif %}"))
     prompt = [dict(role="user",content="one")]
     cfg["prompt_checks"] = [dict(messages=prompt,tokens=[4,1,6,5,1]),
@@ -190,6 +237,14 @@ def manifest_and_data_checks(root):
     rev = json.loads(cli("inspect",manifest))["revision"]
     put(manifest,{**cfg,"expected_revision":rev})
     cli("inspect",manifest)
+    template = get(root/"tokenizer_config.json")["chat_template"]
+    put(root/"tokenizer_config.json", dict(chat_template=template+"{% if not add_generation_prompt %} one end{% endif %}"))
+    put(manifest, dict(cfg, stop_ids=[7, 3]))
+    spec = root/"templated.json"
+    put(spec, dict(model=str(manifest), dataset=str(root/"dataset.jsonl"), output="templated", steps=1))
+    # Six prompt tokens and two completion tokens before the template's own stop.
+    assert json.loads(cli("train", spec))["tokens"] == 8
+    put(root/"tokenizer_config.json", dict(chat_template=template))
     for changes in [dict(stop_ids=[99]),dict(expected_revision="bad"),dict(prompt_checks=[dict(messages=prompt,tokens=[1])])]:
         put(manifest,{**cfg,**changes})
         cli("inspect",manifest,ok=False)
@@ -219,7 +274,21 @@ def promotion(root):
     spec = root/"promotion.json"
     put(spec,dict(model=str(fixtures/"dense.json"),dataset=str(data),output=str(out),suite=str(held_out),steps=6,lr=.02,eval_every=2,
                   checkpoint_every=3,mode="full",target_domain="target",max_tokens=1,protected_margin=0))
+    cfg = get(spec)
+    put(spec, dict(cfg, protected_domains=["missing"]))
+    cli("train", spec, ok=False)
+    put(spec, dict(cfg, protected_domains=["prose"]))
+    original = held_out.read_text()
+    for row in rows:
+        if row["split"] == "test" and row["reference"]:
+            del row["messages"]
+            row["document"] = row["id"]
+    held_out.write_text("\n".join(json.dumps(r) for r in rows if r["split"] != "train"))
+    cli("train", spec, ok=False)
+    held_out.write_text(original)
     cli("train",spec)
+    placement = get(out/"placement.json")
+    assert placement["estimated_checkpoint_bytes"] == placement["trainable_parameters"] * 4 * (1 + 3 * 4)
     assert get(out/"status.json")["state"]=="awaiting_review"
     for split in ["validation","test"]:
         pending = get(out/"pending-review.json")
@@ -228,6 +297,14 @@ def promotion(root):
         review = out/f"{prefix}{pending['step']}"
         key = get(review/"key.json")
         put(review/"ratings.json",dict(review_id=key["review_id"],ratings=[dict(id=v["id"],winner=v["candidate_side"]) for v in key["key"]]))
+        if split == "validation":
+            step = pending["step"]
+            for path in (out/f"validation-{step}.json", review/"key.json", review/"review.json", out/f"export-step-{step}/checkpoint.sha256"):
+                original = path.read_text()
+                token = key["review_id"] if path.name == "review.json" else key["model_revisions"][1]
+                path.write_text(original.replace(token, "stale"))
+                cli("resume", spec, ok=False)
+                path.write_text(original)
         cli("resume",spec)
     selected = get(out/"selected.json")
     assert selected["step"]>0
@@ -397,7 +474,7 @@ with tempfile.TemporaryDirectory() as tmp:
     root = pathlib.Path(tmp)
     multibyte_stream(root)
     hybrid_workflows(root)
-    manifest_and_data_checks(root)
     train(root)
+    manifest_and_data_checks(root)
     promotion(root)
     kill_and_resume(root)

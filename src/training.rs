@@ -8,7 +8,7 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use candle_core::{safetensors, DType, Device, Tensor};
 use candle_nn::ops;
-use rand::{rngs::StdRng, Rng, SeedableRng};
+use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -42,6 +42,7 @@ pub struct Run {
     pub seed: u64,
     pub steps: usize,
     pub lr: f64,
+    pub warmup_steps: usize,
     pub accumulation: usize,
     pub clip_norm: f64,
     pub weight_decay: f64,
@@ -61,6 +62,8 @@ pub struct Run {
     pub eval_every: usize,
     pub checkpoint_every: usize,
     pub target_domain: String,
+    pub protected_domains: Vec<String>,
+    pub min_sources: usize,
     pub protected_margin: f64,
 }
 impl Default for Run {
@@ -76,6 +79,7 @@ impl Default for Run {
             seed: 42,
             steps: 10,
             lr: 0.0001,
+            warmup_steps: 0,
             accumulation: 1,
             clip_norm: 1.,
             weight_decay: 0.01,
@@ -95,6 +99,8 @@ impl Default for Run {
             eval_every: 10,
             checkpoint_every: 1,
             target_domain: "target".into(),
+            protected_domains: Vec::new(),
+            min_sources: 8,
             protected_margin: 0.02,
         }
     }
@@ -110,6 +116,15 @@ pub fn device(name: &str) -> Result<Device> {
     Ok(Device::new_cuda(i)?)
 }
 impl Run {
+    fn evaluates(&self, step: usize) -> bool {
+        step == self.steps || step.is_multiple_of(self.eval_every)
+    }
+    fn checkpoints(&self, step: usize) -> bool {
+        self.evaluates(step) || step.is_multiple_of(self.checkpoint_every)
+    }
+    fn checkpoint_hash(&self, step: usize) -> Result<String> {
+        file_hash(&self.output.join(format!("step-{step}/meta.json")))
+    }
     fn network(&self, a: &Artifact, mode: &str) -> Result<Network> {
         let devices = if self.devices.is_empty() {
             vec![device(&self.device)?]
@@ -145,12 +160,14 @@ impl Run {
                 && c.eval_every > 0
                 && c.checkpoint_every > 0
                 && c.lr > 0.
+                && c.warmup_steps <= c.steps
                 && c.clip_norm > 0.
                 && c.accumulation > 0
                 && c.temperature > 0.
                 && c.weight_decay >= 0.
                 && c.beta >= 0.
                 && c.protected_margin >= 0.
+                && c.min_sources >= 8
                 && c.max_tokens > 0,
             "invalid run configuration"
         );
@@ -175,10 +192,6 @@ impl Run {
             !c.activation_checkpointing || matches!(c.objective, Objective::Sft | Objective::Dapt),
             "activation checkpointing supports SFT and DAPT"
         );
-        ensure!(
-            c.objective != Objective::Grpo || c.checkpoint_every == 1,
-            "GRPO requires a recoverable behavior checkpoint for each step"
-        );
         let parallel_items = if c.objective == Objective::Grpo {
             c.group
         } else {
@@ -201,14 +214,45 @@ fn text_ids(a: &Artifact, text: &str) -> Result<Vec<u32>> {
         .to_vec())
 }
 fn encode(a: &Artifact, row: &Row, answer: &str) -> Result<(Vec<u32>, Vec<u32>)> {
-    let (p, mut t) = if !row.document.is_empty() {
+    let (p, mut t) = if row.messages.is_empty() {
         let ids = text_ids(a, &row.document)?;
         ensure!(!ids.is_empty(), "empty document");
         (ids[..1].to_vec(), ids[1..].to_vec())
-    } else {
+    } else if a.cfg.template == "plain" {
         (a.prompt(&row.messages)?, text_ids(a, answer)?)
+    } else {
+        let prompt = a.prompt(&row.messages)?;
+        let mut chat = row.messages.clone();
+        chat.push(crate::artifact::Message {
+            role: "assistant".into(),
+            content: answer.into(),
+        });
+        let mut full = a.chat_ids(&chat, false)?;
+        ensure!(
+            full.starts_with(&prompt),
+            "template changes prompt tokens on {}",
+            row.id
+        );
+        let target = full.split_off(prompt.len());
+        (prompt, target)
     };
-    t.push(a.cfg.stop_ids[0]);
+    if row.messages.is_empty() {
+        t.push(a.cfg.stop_ids[0]);
+    } else if let Some(end) = t.iter().position(|id| a.cfg.stop_ids.contains(id)) {
+        let tail = a
+            .tok
+            .decode(&t[end + 1..], false)
+            .map_err(anyhow::Error::msg)?;
+        ensure!(
+            end > 0 && tail.trim().is_empty(),
+            "unexpected stop token on {}",
+            row.id
+        );
+        t.truncate(end + 1);
+    } else {
+        ensure!(!t.is_empty(), "empty answer on {}", row.id);
+        t.push(a.cfg.stop_ids[0]);
+    }
     ensure!(
         !p.is_empty() && p.len() + t.len() - 1 <= a.cfg.context,
         "example {} exceeds context",
@@ -304,7 +348,7 @@ fn rollout(
     let mut rng = StdRng::seed_from_u64(c.seed.wrapping_add(step as u64));
     for _ in 0..c.group {
         let (tokens, old, text) = sample(net, a, &prompt, c.max_tokens, c.temperature, &mut rng)?;
-        let reward = f64::from(text.trim() == row.answer.trim());
+        let reward = f64::from(row.accepts(&text));
         samples.push(Sample {
             tokens,
             old,
@@ -381,13 +425,18 @@ fn supervised(
     a: &Artifact,
     c: &Run,
     row: &Row,
+    (p, t): (Vec<u32>, Vec<u32>),
 ) -> Result<Tensor> {
-    let (p, t) = encode(a, row, &row.answer)?;
     let (logits, scores) = net.selected(&p, &t)?;
     match c.objective {
         Objective::Sft | Objective::Dapt => Ok(scores.mean_all()?.neg()?),
         Objective::Dpo => {
             let (_, reject) = encode(a, row, &row.rejected)?;
+            ensure!(
+                t != reject,
+                "preference pair has identical tokens on {}",
+                row.id
+            );
             let margin = (scores.sum_all()? - net.selected(&p, &reject)?.1.sum_all()?)?;
             let reference = reference.context("missing reference")?;
             let base = (reference.selected(&p, &t)?.1.sum_all()?
@@ -412,7 +461,12 @@ struct Adam {
     updates: usize,
 }
 impl Adam {
-    fn step(&mut self, net: &Network, c: &Run, gradients: HashMap<String, Tensor>) -> Result<f64> {
+    fn step(
+        &mut self,
+        net: &Network,
+        c: &Run,
+        gradients: HashMap<String, Tensor>,
+    ) -> Result<(f64, f64)> {
         let mut norm2 = 0.;
         for name in net.vars.keys() {
             let Some(g) = gradients.get(name) else {
@@ -424,6 +478,7 @@ impl Adam {
         let scale = (c.clip_norm / (norm2.sqrt() + 1e-12)).min(1.);
         self.updates += 1;
         let t = self.updates as f64;
+        let lr = c.lr * (t / c.warmup_steps.max(1) as f64).min(1.);
         for (name, grad) in gradients {
             let g = (grad.detach() * scale)?;
             let p = &net.vars[&name];
@@ -441,12 +496,12 @@ impl Adam {
             }
             let direction = (m.affine(1. / (1. - 0.9f64.powf(t)), 0.)?
                 / (v.affine(1. / (1. - 0.999f64.powf(t)), 0.)?.sqrt()? + 1e-8)?)?;
-            let next = ((p.detach() * (1. - c.lr * c.weight_decay))? - (direction * c.lr)?)?;
+            let next = ((p.detach() * (1. - lr * c.weight_decay))? - (direction * lr)?)?;
             p.set(&next)?;
             self.moments.insert(mk, m);
             self.moments.insert(vk, v);
         }
-        Ok(norm2.sqrt())
+        Ok((norm2.sqrt(), lr))
     }
 }
 pub(crate) fn atomic(path: &Path, data: &[u8]) -> Result<()> {
@@ -456,20 +511,20 @@ pub(crate) fn atomic(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 // Limit each serialized shard to approximately 256 MiB (a single tensor can be larger).
-fn write_shards(
+fn write_shards<'a>(
     dir: &Path,
     prefix: &str,
-    tensors: HashMap<String, Tensor>,
+    sizes: impl Iterator<Item = (&'a String, usize)>,
+    load: impl Fn(&str) -> Result<Tensor>,
 ) -> Result<(Value, Value)> {
-    let mut chunks: Vec<HashMap<String, Tensor>> = vec![];
+    let mut chunks: Vec<Vec<&String>> = vec![];
     let mut size = 0;
-    for (name, t) in tensors.into_iter().collect::<BTreeMap<_, _>>() {
-        let bytes = t.elem_count() * t.dtype().size_in_bytes();
+    for (name, bytes) in sizes.collect::<BTreeMap<_, _>>() {
         if chunks.is_empty() || size + bytes > 256 * 1024 * 1024 {
-            chunks.push(HashMap::new());
+            chunks.push(Vec::new());
             size = 0;
         }
-        chunks.last_mut().unwrap().insert(name, t);
+        chunks.last_mut().unwrap().push(name);
         size += bytes;
     }
     let count = chunks.len();
@@ -481,16 +536,25 @@ fn write_shards(
         } else {
             format!("{prefix}-{:05}-of-{count:05}.safetensors", i + 1)
         };
-        for key in chunk.keys() {
+        let mut tensors = HashMap::new();
+        for key in chunk {
+            tensors.insert(key.clone(), load(key)?);
             index.insert(key.clone(), name.clone());
         }
         let path = dir.join(&name);
-        safetensors::save(&chunk, &path)?;
+        safetensors::save(&tensors, &path)?;
         hashes.insert(name, file_hash(&path)?);
     }
     Ok((json!(hashes), json!({"metadata":{},"weight_map":index})))
 }
-fn checkpoint(out: &Path, n: &Network, opt: &Adam, step: usize, metrics: Value) -> Result<()> {
+fn checkpoint(
+    out: &Path,
+    n: &Network,
+    opt: &Adam,
+    step: usize,
+    metrics: Value,
+    next: Option<&Rollout>,
+) -> Result<()> {
     let dest = out.join(format!("step-{step}"));
     let tmp = out.join(format!(".step-{step}"));
     if tmp.exists() {
@@ -504,10 +568,24 @@ fn checkpoint(out: &Path, n: &Network, opt: &Adam, step: usize, metrics: Value) 
         .collect();
     all.extend(opt.moments.iter().map(|(k, v)| (k.clone(), v.clone())));
     let began = Instant::now();
-    let (hashes, _) = write_shards(&tmp, "state", all)?;
+    let sizes = all
+        .iter()
+        .map(|(k, t)| (k, t.elem_count() * t.dtype().size_in_bytes()));
+    let (hashes, _) = write_shards(&tmp, "state", sizes, |k| Ok(all[k].clone()))?;
+    let next_hash = if let Some(group) = next {
+        let path = tmp.join("next.json");
+        save_json(&path, group)?;
+        Some(file_hash(&path)?)
+    } else {
+        None
+    };
     save_json(
         &tmp.join("meta.json"),
-        &json!({"step":step,"updates":opt.updates,"files":hashes,"metrics":metrics,"checkpoint_seconds":began.elapsed().as_secs_f64()}),
+        &json!({
+            "step": step, "updates": opt.updates, "files": hashes, "metrics": metrics,
+            "run": file_hash(&out.join("identity.json"))?, "next_sha256": next_hash,
+            "checkpoint_seconds": began.elapsed().as_secs_f64()
+        }),
     )?;
     fs::rename(tmp, dest)?;
     Ok(())
@@ -516,6 +594,10 @@ fn restore(out: &Path, n: &Network, step: usize, load_moments: bool) -> Result<A
     let dir = out.join(format!("step-{step}"));
     let meta: Value = read_json(&dir.join("meta.json"))?;
     ensure!(meta["step"] == step, "checkpoint step mismatch");
+    ensure!(
+        meta["run"] == file_hash(&out.join("identity.json"))?,
+        "checkpoint belongs to another run"
+    );
     let mut paths = vec![];
     for (name, hash) in meta["files"]
         .as_object()
@@ -547,19 +629,20 @@ fn restore(out: &Path, n: &Network, step: usize, load_moments: bool) -> Result<A
         moments,
     })
 }
-fn schedule<'a>(rows: impl Iterator<Item = &'a Row>) -> Vec<&'a Row> {
+fn schedule<'a>(rows: impl Iterator<Item = &'a Row>, seed: u64) -> Vec<Vec<&'a Row>> {
     let mut groups = BTreeMap::<&str, Vec<&Row>>::new();
     for r in rows {
         groups.entry(&r.domain).or_default().push(r);
     }
-    let mut order = vec![];
-    let longest = groups.values().map(Vec::len).max().unwrap_or(0);
-    for i in 0..longest {
-        for g in groups.values() {
-            order.push(g[i % g.len()]);
-        }
+    let mut rng = StdRng::seed_from_u64(seed);
+    for group in groups.values_mut() {
+        group.shuffle(&mut rng);
     }
-    order
+    groups.into_values().collect()
+}
+fn scheduled<'a>(groups: &[Vec<&'a Row>], index: usize) -> &'a Row {
+    let group = &groups[index % groups.len()];
+    group[index / groups.len() % group.len()]
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Measurement {
@@ -570,6 +653,19 @@ struct Measurement {
     value: f64,
     response: Option<String>,
 }
+fn metric(row: &Row) -> &'static str {
+    if row.messages.is_empty() {
+        "document_log_probability"
+    } else if row.reference {
+        "mean_log_probability"
+    } else {
+        match row.verifier {
+            data::Verifier::Exact => "exact_match",
+            data::Verifier::Integer => "integer_match",
+            data::Verifier::FinalLine => "final_line_match",
+        }
+    }
+}
 fn measure(
     net: &Network,
     a: &Artifact,
@@ -579,10 +675,10 @@ fn measure(
 ) -> Result<Vec<Measurement>> {
     let mut results = vec![];
     for r in rows.iter().filter(|r| r.split == split) {
-        let (metric, value, response) = if r.reference || !r.document.is_empty() {
+        let (value, response) = if r.reference || r.messages.is_empty() {
             let (p, t) = encode(a, r, &r.answer)?;
             let v = net.selected(&p, &t)?.1.mean_all()?.to_scalar::<f32>()?;
-            ("mean_log_probability", f64::from(v), None)
+            (f64::from(v), None)
         } else {
             let prompt = a.prompt(&r.messages)?;
             let (_, _, text) = sample(
@@ -593,18 +689,14 @@ fn measure(
                 0.,
                 &mut StdRng::seed_from_u64(0),
             )?;
-            (
-                "exact_match",
-                f64::from(text.trim() == r.answer.trim()),
-                Some(text),
-            )
+            (f64::from(r.accepts(&text)), Some(text))
         };
         ensure!(value.is_finite(), "non-finite evaluation");
         results.push(Measurement {
             id: r.id.clone(),
             source: r.source.clone(),
             domain: r.domain.clone(),
-            metric: metric.into(),
+            metric: metric(r).into(),
             value,
             response,
         });
@@ -628,16 +720,22 @@ fn compare(
     candidate: &[Measurement],
     target: &str,
     margin: f64,
+    min_sources: usize,
 ) -> Result<Value> {
     ensure!(base.len() == candidate.len(), "unpaired evaluation");
     let mut groups = BTreeMap::<(&str, &str), BTreeMap<&str, Vec<f64>>>::new();
+    let mut informative = std::collections::BTreeSet::new();
     for (b, c) in base.iter().zip(candidate) {
         ensure!(
             b.id == c.id && b.metric == c.metric && b.source == c.source && b.domain == c.domain,
             "unpaired example"
         );
+        let key = (b.domain.as_str(), b.metric.as_str());
+        if b.response.is_none() || b.value > 0. || c.value > 0. {
+            informative.insert(key);
+        }
         groups
-            .entry((&b.domain, &b.metric))
+            .entry(key)
             .or_default()
             .entry(&b.source)
             .or_default()
@@ -654,7 +752,9 @@ fn compare(
             .collect();
         let n = deltas.len();
         let (mean, lower) = paired_bound(&deltas);
-        let pass = n >= 8
+        let measured = informative.contains(&(domain, metric));
+        let pass = measured
+            && n >= min_sources
             && if domain == target {
                 lower > 0.
             } else {
@@ -668,7 +768,10 @@ fn compare(
             target_gain = Some(mean);
         }
         eligible &= pass;
-        report.push(json!({"domain":domain,"metric":metric,"sources":n,"mean_delta":mean,"lower_95":lower,"pass":pass}));
+        report.push(json!({
+            "domain": domain, "metric": metric, "sources": n, "informative": measured,
+            "mean_delta": mean, "lower_95": lower, "pass": pass
+        }));
     }
     let gain = target_gain.context("target domain absent in evaluation")?;
     Ok(
@@ -746,9 +849,9 @@ pub fn merge_adapter(base: &Path, adapter: &Path, dest: &Path) -> Result<()> {
         )?;
     }
     ensure!(weights.is_empty(), "unexpected adapter parameters");
-    write_export(&n, &a, dest)
+    write_export(&n, &a, dest, None)
 }
-fn write_export(n: &Network, a: &Artifact, dest: &Path) -> Result<()> {
+fn write_export(n: &Network, a: &Artifact, dest: &Path, checkpoint: Option<&str>) -> Result<()> {
     ensure!(!dest.exists(), "export destination exists");
     let tmp = dest.with_file_name(format!(
         ".export-{}-{}",
@@ -760,7 +863,9 @@ fn write_export(n: &Network, a: &Artifact, dest: &Path) -> Result<()> {
     fs::create_dir(&tmp)?;
     let result = (|| -> Result<()> {
         fs::create_dir(tmp.join("weights"))?;
-        let (hashes, index) = write_shards(&tmp.join("weights"), "model", n.merged()?)?;
+        let sizes = n.base.iter().map(|(k, t)| (k, t.numel() * 4));
+        let (hashes, index) =
+            write_shards(&tmp.join("weights"), "model", sizes, |k| n.merged_weight(k))?;
         if hashes.as_object().unwrap().len() > 1 {
             save_json(&tmp.join("weights/model.safetensors.index.json"), &index)?;
         }
@@ -799,6 +904,9 @@ fn write_export(n: &Network, a: &Artifact, dest: &Path) -> Result<()> {
         save_json(&manifest, &cfg)?;
         cfg.expected_revision = Some(Artifact::open(&manifest)?.revision);
         save_json(&manifest, &cfg)?;
+        if let Some(hash) = checkpoint {
+            fs::write(tmp.join("checkpoint.sha256"), hash)?;
+        }
         fs::rename(&tmp, dest)?;
         Ok(())
     })();
@@ -832,7 +940,7 @@ fn identity(c: &Run, a: &Artifact) -> Result<Value> {
     Ok(
         json!({"run":c,"model":a.revision,"weights":a.hashes,"dataset":file_hash(&c.dataset)?,"teacher":teacher,"suite":c.suite.as_deref().map(file_hash).transpose()?,
  "implementation":implementation_id(),
- "precision":c.precision,"optimizer":"adamw","verifier":"trimmed-exact-v1"}),
+ "precision":c.precision,"optimizer":"adamw","verifier":"per-row-v1"}),
     )
 }
 fn latest(out: &Path) -> Result<usize> {
@@ -847,14 +955,14 @@ fn check_rows(rows: &[Row], c: &Run) -> Result<()> {
     for r in rows.iter().filter(|r| r.split == "train") {
         train_domains.insert(&r.domain);
         ensure!(
-            (c.objective == Objective::Dapt) == !r.document.is_empty(),
+            (c.objective == Objective::Dapt) == r.messages.is_empty(),
             "wrong input type for {} on {:?}",
             r.id,
             c.objective
         );
         if c.objective == Objective::Dpo {
             ensure!(
-                !r.rejected.trim().is_empty() && r.answer.trim() != r.rejected.trim(),
+                !r.rejected.trim().is_empty() && !r.accepts(&r.rejected),
                 "invalid preference pair"
             );
         }
@@ -867,7 +975,7 @@ fn check_rows(rows: &[Row], c: &Run) -> Result<()> {
     let strata = |split: &str| {
         rows.iter()
             .filter(|r| r.split == split)
-            .map(|r| (&r.domain, r.reference || !r.document.is_empty()))
+            .map(|r| (&r.domain, metric(r)))
             .collect::<std::collections::BTreeSet<_>>()
     };
     let validation = strata("validation");
@@ -883,6 +991,12 @@ fn check_rows(rows: &[Row], c: &Run) -> Result<()> {
         train_domains.is_subset(&domains),
         "missing training domain in held-out data"
     );
+    for domain in &c.protected_domains {
+        ensure!(
+            domain != &c.target_domain && domains.contains(domain),
+            "missing or invalid protected domain: {domain}"
+        );
+    }
     ensure!(
         validation
             .iter()
@@ -928,13 +1042,16 @@ pub fn run(path: &Path, resume: bool) -> Result<()> {
     }
     let cancel = c.output.join("cancel");
     if resume && cancel.exists() {
-        fs::remove_file(cancel)?;
+        fs::remove_file(&cancel)?;
     }
     let state = c.output.join("status.json");
     save_json(&state, &json!({"state":"running"}))?;
     let result = train_loop(&c, a, &rows, resume, path);
     match &result {
         Err(e) => save_json(&state, &json!({"state":"failed","error":format!("{e:#}")}))?,
+        Ok("awaiting_review") if cancel.exists() => {
+            save_json(&state, &json!({"state":"cancelled"}))?
+        }
         Ok(state_name) => save_json(&state, &json!({"state":state_name}))?,
     }
     result.map(|_| ())
@@ -968,23 +1085,42 @@ fn train_loop(
     path: &Path,
 ) -> Result<&'static str> {
     let net = c.network(&a, &c.mode)?;
+    let resumed = resume && c.output.join("step-0").exists();
+    let start = if resumed { latest(&c.output)? } else { 0 };
+    ensure!(start <= c.steps, "checkpoint exceeds configured steps");
+    let trainable = net.vars.values().map(|v| v.elem_count()).sum::<usize>();
+    // FP32 parameters and two Adam moments, with parameters alone at step zero.
+    let saves = if c.checkpoint_every == 1 || c.eval_every == 1 {
+        c.steps - start
+    } else {
+        (start..c.steps).filter(|s| c.checkpoints(s + 1)).count()
+    };
+    let bytes = (trainable as u64 * 4).saturating_mul(
+        (saves as u64)
+            .saturating_mul(3)
+            .saturating_add(u64::from(!resumed)),
+    );
+    let available = fs2::available_space(&c.output)?;
     save_json(
         &c.output.join("placement.json"),
         &json!({
-            "trainable_parameters":net.vars.values().map(|v|v.elem_count()).sum::<usize>(),
+            "trainable_parameters": trainable,
+            "estimated_checkpoint_bytes": bytes,
+            "available_disk_bytes": available,
             "frozen_storage_bytes":net.base.values().map(|t|t.bytes()).sum::<usize>(),
             "base_parameters":net.base.values().map(|t|t.numel()).sum::<usize>(),
             "precision":c.precision, "devices": if c.devices.is_empty(){vec![c.device.clone()]}else{c.devices.clone()}
         }),
     )?;
+    ensure!(
+        bytes <= available,
+        "checkpoints need approximately {bytes} bytes, only {available} available"
+    );
     let reference = net.frozen_base();
     let teacher = load_teacher(c, &a, &net)?;
-    let start = if resume && c.output.join("step-0").exists() {
-        latest(&c.output)?
-    } else {
-        checkpoint(&c.output, &net, &Adam::default(), 0, json!({}))?;
-        0
-    };
+    if !resumed {
+        checkpoint(&c.output, &net, &Adam::default(), 0, json!({}), None)?;
+    }
     let mut opt = restore(&c.output, &net, start, start < c.steps)?;
     // Qualify a quantized adaptation against the original dense base. Keep the extra
     // full-precision reference on the host so it does not consume the trainer's VRAM.
@@ -1003,20 +1139,27 @@ fn train_loop(
         train
             .clone()
             .filter(|r| c.objective != Objective::Grpo || !r.reference),
+        c.seed,
     );
-    let replay = schedule(train.filter(|r| r.reference));
-    let mut pending = None;
+    let replay = schedule(train.filter(|r| r.reference), c.seed);
+    let mut pending: Option<Rollout> = if start < c.steps && start > 0 && c.asynchronous {
+        let dir = c.output.join(format!("step-{start}"));
+        let meta: Value = read_json(&dir.join("meta.json"))?;
+        let path = dir.join("next.json");
+        ensure!(
+            meta["next_sha256"] == file_hash(&path)?,
+            "pending rollout integrity mismatch"
+        );
+        Some(read_json(&path)?)
+    } else {
+        None
+    };
     let launch = |actor: Network, step: usize, behavior: usize| {
         let a = a.clone();
         let settings = c.clone();
-        let row = order[step % order.len()].clone();
+        let row = scheduled(&order, step).clone();
         std::thread::spawn(move || rollout(&actor, &a, &settings, &row, step, behavior))
     };
-    if start < c.steps && start > 0 && c.asynchronous {
-        let actor = net.snapshot()?;
-        restore(&c.output, &actor, start - 1, false)?;
-        pending = Some(launch(actor, start, start - 1));
-    }
     let local = distributed::Replica {
         net: &net,
         reference: &reference,
@@ -1038,17 +1181,16 @@ fn train_loop(
         let mut total = 0.;
         let tokens;
         let mut rl_info = Value::Null;
+        let mut actor = None;
         if c.objective == Objective::Grpo {
-            let row = order[step % order.len()];
-            let r = if let Some(job) = pending.take() {
-                job.join()
-                    .map_err(|_| anyhow::anyhow!("rollout worker panicked"))??
-            } else {
-                rollout(&net, &a, c, row, step, step)?
+            let row = scheduled(&order, step);
+            let r = match pending.take() {
+                Some(group) => group,
+                None => rollout(&net, &a, c, row, step, step)?,
             };
             r.validate(step, &row.id)?;
             if c.asynchronous && step + 1 < c.steps {
-                pending = Some(launch(net.snapshot()?, step + 1, step));
+                actor = Some(launch(net.snapshot()?, step + 1, step));
             }
             tokens = r.samples.iter().map(|s| s.tokens.len()).sum();
             let reward = r.samples.iter().map(|s| s.reward).sum::<f64>() / c.group as f64;
@@ -1067,7 +1209,7 @@ fn train_loop(
             if let Some(l) = loss {
                 total = l;
                 if !replay.is_empty() && c.rehearsal_weight > 0. {
-                    let example = replay[step % replay.len()];
+                    let example = scheduled(&replay, step);
                     let (p, t) = encode(&a, example, &example.answer)?;
                     let loss = (net.selected(&p, &t)?.1.mean_all()?.neg()? * c.rehearsal_weight)?;
                     total += f64::from(loss.to_scalar::<f32>()?);
@@ -1077,16 +1219,16 @@ fn train_loop(
             }
             let mut record = json!(r);
             record["base_revision"] = json!(a.revision);
-            record["policy_sha256"] = json!(file_hash(
-                &c.output.join(format!("step-{}/meta.json", r.behavior))
-            )?);
+            if c.checkpoints(r.behavior) {
+                record["policy_sha256"] = json!(c.checkpoint_hash(r.behavior)?);
+            }
             record["sampling"] = json!({"temperature":c.temperature,"max_tokens":c.max_tokens,"seed":c.seed.wrapping_add(step as u64)});
-            record["verifier"] = json!("trimmed-exact-v1");
+            record["verifier"] = json!(row.verifier);
             save_json(&c.output.join(format!("rollout-{step}.json")), &record)?;
         } else {
             let batch = distributed::Batch::Examples(
                 (0..c.accumulation)
-                    .map(|i| order[(step * c.accumulation + i) % order.len()].clone())
+                    .map(|i| scheduled(&order, step * c.accumulation + i).clone())
                     .collect(),
             );
             let result = peers.step(&local, &batch, step)?;
@@ -1094,33 +1236,57 @@ fn train_loop(
             total = result.loss;
             tokens = result.tokens;
         }
-        let grad_norm = if grads.is_empty() {
-            0.
+        let (grad_norm, lr) = if grads.is_empty() {
+            (0., 0.)
         } else {
             opt.step(&net, c, grads)?
         };
+        if let Some(job) = actor {
+            pending = Some(
+                job.join()
+                    .map_err(|_| anyhow::anyhow!("rollout worker panicked"))??,
+            );
+        }
         let sec = began.elapsed().as_secs_f64();
-        let metrics = json!({"step":step+1,"loss":total,"grad_norm":grad_norm,"tokens":tokens,"seconds":sec,"tokens_per_second":tokens as f64/sec,"rollout":rl_info});
-        let evaluate = (step + 1) % c.eval_every == 0 || step + 1 == c.steps;
-        if evaluate || (step + 1) % c.checkpoint_every == 0 {
-            checkpoint(&c.output, &net, &opt, step + 1, metrics.clone())?;
+        let metrics = json!({
+            "step": step + 1, "updates": opt.updates, "lr": lr,
+            "loss": total, "grad_norm": grad_norm,
+            "tokens": tokens, "seconds": sec, "tokens_per_second": tokens as f64 / sec,
+            "rollout": rl_info
+        });
+        if c.checkpoints(step + 1) {
+            checkpoint(
+                &c.output,
+                &net,
+                &opt,
+                step + 1,
+                metrics.clone(),
+                pending.as_ref(),
+            )?;
         }
         save_json(
             &c.output.join("status.json"),
             &json!({"state":"running","step":step+1,"steps":c.steps}),
         )?;
         println!("{metrics}");
-        if evaluate {
+        if c.evaluates(step + 1) && !cancel.exists() {
             validation(c, &a, &net, rows, &baseline, step + 1)?;
         }
     }
     drop(peers);
     drop(teacher);
+    if cancel.exists() {
+        return Ok("cancelled");
+    }
+    ensure!(
+        opt.updates > 0,
+        "no optimizer updates: all GRPO groups had uniform rewards"
+    );
     // Evaluation can be interrupted after checkpoint rename. Rebuild missing evaluations.
     let mut best = 0;
     let mut best_gain = 0.;
     for step in 1..=c.steps {
-        if step % c.eval_every != 0 && step != c.steps {
+        if !c.evaluates(step) {
             continue;
         }
         let path = c.output.join(format!("validation-{step}.json"));
@@ -1129,6 +1295,10 @@ fn train_loop(
             validation(c, &a, &net, rows, &baseline, step)?;
         }
         let v: Value = read_json(&path)?;
+        ensure!(
+            v["checkpoint"] == c.checkpoint_hash(step)?,
+            "validation belongs to a different checkpoint at step {step}"
+        );
         let gain = v["comparison"]["target_gain"]
             .as_f64()
             .context("invalid comparison")?;
@@ -1140,28 +1310,29 @@ fn train_loop(
     restore(&c.output, &net, best, false)?;
     // Test the exact exported computation. Merging an adapter or changing compute precision
     // can alter a close greedy decision even when the training loss barely changes.
-    let serving_candidate = if best > 0 {
-        let dest = c.output.join(format!("export-step-{best}"));
+    let serving_export = |step| -> Result<Artifact> {
+        let dest = c.output.join(format!("export-step-{step}"));
+        let hash = c.checkpoint_hash(step)?;
         if !dest.exists() {
-            write_export(&net, &a, &dest)?;
+            let model = if step == 0 { eval_base } else { &net };
+            write_export(model, &a, &dest, Some(&hash))?;
         }
-        Some(Network::load(
-            &Artifact::open(&dest.join("model.json"))?,
-            &Device::Cpu,
-            "frozen",
-            0,
-            0,
-        )?)
+        ensure!(
+            fs::read_to_string(dest.join("checkpoint.sha256"))? == hash,
+            "stale export at step {step}"
+        );
+        Artifact::open(&dest.join("model.json"))
+    };
+    let mut exported = serving_export(best)?;
+    let serving_candidate = if best > 0 {
+        Some(Network::load(&exported, &Device::Cpu, "frozen", 0, 0)?)
     } else {
         None
     };
     let candidate_model = serving_candidate.as_ref().unwrap_or(eval_base);
     match review_candidate(c, &a, rows, eval_base, candidate_model, best, "validation")? {
         None => return Ok("awaiting_review"),
-        Some(false) => {
-            best = 0;
-            restore(&c.output, &net, best, false)?;
-        }
+        Some(false) => best = 0,
         Some(true) => {}
     }
     let base_test = measure(eval_base, &a, rows, "test", c.max_tokens)?;
@@ -1170,7 +1341,13 @@ fn train_loop(
     } else {
         measure(candidate_model, &a, rows, "test", c.max_tokens)?
     };
-    let comparison = compare(&base_test, &candidate, &c.target_domain, c.protected_margin)?;
+    let comparison = compare(
+        &base_test,
+        &candidate,
+        &c.target_domain,
+        c.protected_margin,
+        c.min_sources,
+    )?;
     save_json(
         &c.output.join("test.json"),
         &json!({"step":best,"base":base_test,"candidate":candidate,"comparison":comparison}),
@@ -1186,15 +1363,14 @@ fn train_loop(
         };
         if !accepted {
             best = 0;
-            restore(&c.output, &net, best, false)?;
         }
     }
-    let model = c.output.join(format!("export-step-{best}"));
-    if !model.exists() {
-        write_export(if best == 0 { eval_base } else { &net }, &a, &model)?;
+    if best == 0 && serving_candidate.is_some() {
+        exported = serving_export(0)?;
     }
-    let manifest = model.join("model.json");
-    let exported = Artifact::open(&manifest)?;
+    if cancel.exists() {
+        return Ok("cancelled");
+    }
     save_json(
         &c.output.join("selected.json"),
         &json!({"step":best,"base_revision":a.revision,"revision":exported.revision,"manifest":format!("export-step-{best}/model.json")}),
@@ -1220,6 +1396,8 @@ fn review_candidate(
         } else {
             format!("review-test-{best}")
         });
+        let revisions = [a.revision.clone(), c.checkpoint_hash(best)?];
+        let suite = c.suite.as_ref().unwrap_or(&c.dataset);
         if !dir.exists() {
             let mut outputs = vec![];
             for model in [reference, net] {
@@ -1240,17 +1418,32 @@ fn review_candidate(
                 }
                 outputs.push(answers);
             }
-            let rev = file_hash(&c.output.join(format!("step-{best}/meta.json")))?;
             packet(
                 &prose,
                 &outputs,
-                &[a.revision.clone(), rev],
-                c.suite.as_ref().unwrap_or(&c.dataset),
+                &revisions,
+                suite,
                 &dir,
                 split,
                 c.max_tokens,
             )?;
         }
+        let key: Value = read_json(&dir.join("key.json"))?;
+        let review: Value = read_json(&dir.join("review.json"))?;
+        let id = digest(&serde_json::to_vec(&(
+            &review["pairs"],
+            &key["key"],
+            &revisions,
+        ))?);
+        ensure!(
+            key["review_id"] == id
+                && review["review_id"] == id
+                && key["model_revisions"] == json!(revisions)
+                && key["split"] == split
+                && key["suite"] == file_hash(suite)?
+                && key["max_tokens"] == c.max_tokens,
+            "stale {split} review at step {best}"
+        );
         let ratings = dir.join("ratings.json");
         if !ratings.exists() {
             save_json(
@@ -1263,7 +1456,7 @@ fn review_candidate(
             );
             return Ok(None);
         }
-        let grades = grade(&dir.join("key.json"), &ratings)?;
+        let grades = grade_values(&key, &read_json(&ratings)?)?;
         let mut groups = BTreeMap::<&str, BTreeMap<&str, Vec<f64>>>::new();
         for v in grades["samples"].as_array().unwrap() {
             groups
@@ -1279,7 +1472,7 @@ fn review_candidate(
                 .map(|v| v.iter().sum::<f64>() / v.len() as f64)
                 .collect();
             let lower = paired_bound(&delta).1;
-            delta.len() >= 8
+            delta.len() >= c.min_sources
                 && if domain == c.target_domain {
                     lower > 0.
                 } else {
@@ -1304,10 +1497,19 @@ fn validation(
 ) -> Result<()> {
     let began = Instant::now();
     let samples = measure(n, a, rows, "validation", c.max_tokens)?;
-    let comparison = compare(base, &samples, &c.target_domain, c.protected_margin)?;
+    let comparison = compare(
+        base,
+        &samples,
+        &c.target_domain,
+        c.protected_margin,
+        c.min_sources,
+    )?;
     save_json(
         &c.output.join(format!("validation-{step}.json")),
-        &json!({"step":step,"samples":samples,"comparison":comparison,"seconds":began.elapsed().as_secs_f64()}),
+        &json!({
+            "step": step, "checkpoint": c.checkpoint_hash(step)?,
+            "samples": samples, "comparison": comparison, "seconds": began.elapsed().as_secs_f64()
+        }),
     )
 }
 pub fn export(path: &Path, step: usize, dest: &Path) -> Result<()> {
@@ -1319,7 +1521,7 @@ pub fn export(path: &Path, step: usize, dest: &Path) -> Result<()> {
     );
     let n = c.network(&a, &c.mode)?;
     restore(&c.output, &n, step, false)?;
-    write_export(&n, &a, dest)
+    write_export(&n, &a, dest, Some(&c.checkpoint_hash(step)?))
 }
 pub fn evaluate(
     base: &Path,
@@ -1338,7 +1540,7 @@ pub fn evaluate(
         revisions.push(a.revision);
     }
     Ok(
-        json!({"revisions":revisions,"dataset":file_hash(suite)?,"decoding":{"temperature":0,"max_tokens":64},"comparison":compare(&results[0],&results[1],target,margin)?,"samples":results}),
+        json!({"revisions":revisions,"dataset":file_hash(suite)?,"decoding":{"temperature":0,"max_tokens":64},"comparison":compare(&results[0],&results[1],target,margin,8)?,"samples":results}),
     )
 }
 pub fn sequence(teacher: &Path, input: &Path, out: &Path) -> Result<()> {
@@ -1346,7 +1548,8 @@ pub fn sequence(teacher: &Path, input: &Path, out: &Path) -> Result<()> {
     let net = Network::load(&a, &Device::Cpu, "frozen", 0, 0)?;
     let rows = data::read(input, false)?;
     let mut lines = Vec::new();
-    for row in rows {
+    let mut accepted = 0;
+    for mut row in rows {
         if row.split != "train" {
             writeln!(lines, "{}", serde_json::to_string(&row)?)?;
             continue;
@@ -1360,23 +1563,23 @@ pub fn sequence(teacher: &Path, input: &Path, out: &Path) -> Result<()> {
         let mut rng = StdRng::seed_from_u64(seed);
         for _ in 0..4 {
             let (_, _, response) = sample(&net, &a, &p, 64, 1., &mut rng)?;
-            if response.trim() == row.answer.trim() {
+            if row.accepts(&response) {
+                if response.trim() != row.answer.trim() {
+                    row.alternate_answers
+                        .retain(|a| a.trim() != response.trim());
+                    row.alternate_answers.push(row.answer.clone());
+                }
+                row.answer = response;
                 let mut v = json!(row);
-                v["answer"] = json!(response);
                 v["teacher"] =
                     json!({"revision":a.revision,"seed":seed,"temperature":1,"max_tokens":64});
                 writeln!(lines, "{v}")?;
+                accepted += 1;
                 break;
             }
         }
     }
-    ensure!(
-        lines
-            .split(|b| *b == b'\n')
-            .filter_map(|l| serde_json::from_slice::<Value>(l).ok())
-            .any(|v| v["split"] == "train"),
-        "no accepted training examples"
-    );
+    ensure!(accepted > 0, "no accepted training examples");
     File::create_new(out)?.write_all(&lines)?;
     Ok(())
 }
@@ -1591,15 +1794,23 @@ mod tests {
         }
         let base = scores(0., 1., 10);
         assert_eq!(
-            compare(&base, &scores(1., 0.9, 10), "math", 0.02)?["eligible"],
+            compare(&base, &scores(1., 0.9, 10), "math", 0.02, 8)?["eligible"],
             false
         );
         assert_eq!(
-            compare(&base, &scores(1., 1., 10), "math", 0.02)?["eligible"],
+            compare(&base, &scores(1., 1., 10), "math", 0.02, 8)?["eligible"],
             true
         );
         assert_eq!(
-            compare(&scores(0., 1., 3), &scores(1., 1., 3), "math", 0.02)?["eligible"],
+            compare(&base, &scores(1., 1., 10), "math", 0.02, 11)?["eligible"],
+            false
+        );
+        let mut floor = scores(0., 0., 10);
+        for row in &mut floor {
+            row.response = Some(String::new());
+        }
+        assert_eq!(
+            compare(&floor, &scores(1., 0., 10), "math", 0.02, 8)?["eligible"],
             false
         );
         Ok(())

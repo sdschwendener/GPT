@@ -32,6 +32,8 @@ See the [training guide](TRAINING.md) for all objectives and the promotion rule.
 
 ## Try the small Qwen3.5 checkpoint
 
+For opt-in CPU inference with packed Q4_0 feed-forward matrices, run `HEARTH_QWEN_Q4=1 target/release/hearth serve tests/fixtures/qwen35-q4.json`. The remaining Qwen weights use F32. Quantized arithmetic can change the output.
+
 ```sh
 target/release/hearth serve tests/fixtures/qwen35-q4.json
 ```

@@ -1,6 +1,9 @@
 //! Translate dense GGUF text backbones into the parameter layout used for autodiff.
 use anyhow::{ensure, Context, Result};
-use candle_core::{quantized::gguf_file::Content, Device, Tensor};
+use candle_core::{
+    quantized::{gguf_file::Content, GgmlDType, QTensor},
+    Device, Tensor,
+};
 use serde_json::{json, Value};
 use std::{fs::File, path::Path};
 
@@ -125,8 +128,10 @@ impl Reader {
     pub fn tensors(
         &mut self,
         devices: &[Device],
+        keep_q4: bool,
         mut sink: impl FnMut(String, Tensor) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<Vec<(String, QTensor)>> {
+        let mut packed = Vec::new();
         let c = self.config.clone();
         let dim = |key: &str| c[key].as_u64().unwrap_or(0) as usize;
         let qwen = c["model_type"] == "qwen3_5_text";
@@ -159,7 +164,6 @@ impl Reader {
             let dev = &devices[i * devices.len() / layers];
             let name = |s: &str| format!("blk.{i}.{s}");
             let hf = |s: &str| format!("model.layers.{i}.{s}");
-            let mut load = |s: &str| get(self, &name(s), dev);
             for (gg, key) in [
                 ("attn_norm", "input_layernorm"),
                 (
@@ -174,9 +178,21 @@ impl Reader {
                 ("ffn_up", "mlp.up_proj"),
                 ("ffn_down", "mlp.down_proj"),
             ] {
-                let t = load(&format!("{gg}.weight"))?;
+                let raw =
+                    self.content
+                        .tensor(&mut self.file, &name(&format!("{gg}.weight")), dev)?;
+                let target = hf(&format!("{key}.weight"));
+                if keep_q4 && gg.starts_with("ffn_") && raw.dtype() == GgmlDType::Q4_0 {
+                    ensure!(
+                        raw.shape().dims2()?.1.is_multiple_of(32),
+                        "unaligned Q4_0 matrix"
+                    );
+                    packed.push((target, raw));
+                    continue;
+                }
+                let t = raw.dequantize(dev)?;
                 sink(
-                    hf(&format!("{key}.weight")),
+                    target,
                     if qwen && gg.ends_with("norm") {
                         (t - 1.)?
                     } else {
@@ -196,7 +212,7 @@ impl Reader {
                     if !qwen && gg.ends_with("norm") {
                         continue;
                     }
-                    let mut t = load(&format!("{gg}.weight"))?;
+                    let mut t = get(self, &name(&format!("{gg}.weight")), dev)?;
                     if qwen && gg.ends_with("norm") {
                         t = (t - 1.)?;
                     }
@@ -301,6 +317,6 @@ impl Reader {
                 sink(hf(&format!("linear_attn.{key}")), t)?;
             }
         }
-        Ok(())
+        Ok(packed)
     }
 }

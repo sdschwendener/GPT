@@ -65,7 +65,9 @@ fn load(path: &Path) -> Result<(Engine, Artifact)> {
             .to_string()?
             == "qwen35"
         {
-            let model = Network::load(&a, &device, "frozen", 0, 0)?;
+            let packed = std::env::var("HEARTH_QWEN_Q4").as_deref() == Ok("1");
+            let mode = if packed { "packed" } else { "frozen" };
+            let model = Network::load(&a, &device, mode, 0, 0)?;
             a.cfg.context = model.cfg.max_position_embeddings;
             Weights::Dense(Box::new(model))
         } else {

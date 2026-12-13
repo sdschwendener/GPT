@@ -101,7 +101,10 @@ impl Artifact {
             cfg.context >= 2 && !cfg.stop_ids.is_empty(),
             "need context and stop IDs"
         );
-        let tok = Tokenizer::from_file(&cfg.tokenizer).map_err(anyhow::Error::msg)?;
+        let mut tok = Tokenizer::from_file(&cfg.tokenizer).map_err(anyhow::Error::msg)?;
+        // Context checks and completion labels need the complete, unpadded sequence.
+        tok.with_truncation(None).map_err(anyhow::Error::msg)?;
+        tok.with_padding(None);
         ensure!(
             cfg.stop_ids.iter().all(|id| tok.id_to_token(*id).is_some()),
             "stop ID absent from tokenizer"
@@ -270,6 +273,9 @@ impl Artifact {
         Ok(artifact)
     }
     pub fn prompt(&self, msg: &[Message]) -> Result<Vec<u32>> {
+        self.chat_ids(msg, true)
+    }
+    pub(crate) fn chat_ids(&self, msg: &[Message], generate: bool) -> Result<Vec<u32>> {
         ensure!(
             !msg.is_empty()
                 && msg.iter().all(
@@ -283,7 +289,7 @@ impl Artifact {
             ctx["messages"] = json!(msg);
             ctx["tools"] = json!([]);
             ctx["documents"] = json!([]);
-            ctx["add_generation_prompt"] = json!(true);
+            ctx["add_generation_prompt"] = json!(generate);
             env.get_template("chat")?.render(ctx)?
         } else {
             let mut p = if self.cfg.template == "llama3" {
@@ -301,11 +307,13 @@ impl Artifact {
                     _ => format!("{}: {}\n", m.role, m.content),
                 };
             }
-            p += match self.cfg.template.as_str() {
-                "llama3" => "<|start_header_id|>assistant<|end_header_id|>\n\n",
-                "chatml" => "<|im_start|>assistant\n",
-                _ => "assistant:",
-            };
+            if generate {
+                p += match self.cfg.template.as_str() {
+                    "llama3" => "<|start_header_id|>assistant<|end_header_id|>\n\n",
+                    "chatml" => "<|im_start|>assistant\n",
+                    _ => "assistant:",
+                };
+            }
             p
         };
         Ok(self

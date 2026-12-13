@@ -43,7 +43,12 @@ $('form').onsubmit=async e=>{e.preventDefault();if(controller||!loaded||!box.val
 async function refreshJobs(){const list=$('#jobList');try{const resp=await fetch('/api/jobs');if(!resp.ok)throw Error(await resp.text());const jobs=await resp.json();list.replaceChildren();
  if(!jobs.length)list.textContent='Set HEARTH_JOBS to the folder containing your run configurations.';
  for(const job of jobs){const p=document.createElement('p');p.append(document.createTextNode(job.id+' · '+job.status.state));if(job.status.state==='awaiting_review'){p.append(button('Review',async()=>{try{const r=await fetch('/api/jobs/'+job.id+'/review');if(!r.ok)throw Error(await r.text());loadReview(await r.json(),job.id);$('#jobDialog').close();$('#compare').showModal()}catch(e){alert(e.message)}}))}
- for(const op of (job.status.state==='running'?['cancel']:job.status.state==='ready'?['train']:['interrupted','cancelled','failed'].includes(job.status.state)?['resume']:[])){
+ if(job.status.error) p.append(document.createTextNode(' · '+job.status.error));
+ const state = job.status.state;
+ const actions = state === 'running' ? ['cancel']
+   : ['ready','start_failed'].includes(state) ? ['train']
+   : ['interrupted','cancelled','failed'].includes(state) ? ['resume'] : [];
+ for(const op of actions){
  p.append(button(op,async()=>{const r=await fetch('/api/jobs/'+encodeURIComponent(job.id)+'/'+op,{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});if(!r.ok)alert(await r.text());await refreshJobs()}))}list.append(p)}}catch(e){list.textContent=e.message}}
 $('#jobs').onclick=()=>{$('#jobDialog').showModal();refreshJobs()};setInterval(()=>{if($('#jobDialog').open)refreshJobs()},2500);
 let comparisons=[],ratings=[],cursor=0,reviewId='',jobId=null;

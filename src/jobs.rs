@@ -66,7 +66,6 @@ async fn list(State(s): State<App>) -> Result<Json<Value>, ApiError> {
     };
     let mut items = vec![];
     let mut children = s.jobs.children.lock().await;
-    children.retain(|_, p| matches!(p.try_wait(), Ok(None)));
     for file in std::fs::read_dir(root).map_err(conflict)? {
         let path = file.map_err(conflict)?.path();
         if path.extension().is_none_or(|s| s != "json") {
@@ -80,10 +79,19 @@ async fn list(State(s): State<App>) -> Result<Json<Value>, ApiError> {
         };
         let mut status =
             read_json::<Value>(&dir.join("status.json")).unwrap_or(json!({"state":"ready"}));
-        if children.contains_key(id) && status["state"] != "running" {
+        let exit = children
+            .get_mut(id)
+            .map(Child::try_wait)
+            .transpose()
+            .map_err(conflict)?
+            .flatten();
+        let active = children.contains_key(id) && exit.is_none();
+        if active && status["state"] != "running" {
             status = json!({"state":"starting"});
-        } else if status["state"] == "running" && !locked(&dir) && !children.contains_key(id) {
+        } else if status["state"] == "running" && !active && !locked(&dir) {
             status = json!({"state":"interrupted"});
+        } else if status["state"] == "ready" && exit.is_some_and(|e| !e.success()) {
+            status = json!({"state":"start_failed","error":"Check the server log."});
         }
         items.push(json!({"id":id,"status":status}));
     }
